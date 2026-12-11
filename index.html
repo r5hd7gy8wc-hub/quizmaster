@@ -165,10 +165,9 @@
             background: rgba(255,255,255,0.1); color: #94a3b8;
             border-radius: 50%; width: 28px; height: 28px;
             display: flex; align-items: center; justify-content: center;
-            margin-top: 4px; cursor: pointer; font-size: 0.8rem;
+            margin-top: 4px; font-size: 0.8rem;
         }
-        .joker-btn:hover { background: #334155; color: white; transform: scale(1.1); }
-        .joker-btn.used { opacity: 0.3; cursor: not-allowed; text-decoration: line-through; }
+        .joker-btn.used { opacity: 0.3; filter: grayscale(1); }
         
         /* UPDATED: Vertical Input Layout */
         .input-grid {
@@ -253,7 +252,7 @@
                 <h2 class="text-2xl font-black mb-2 text-white uppercase">API Setup</h2>
                 <p class="text-slate-400 mb-6 text-sm">Bitte Google Gemini API Key eingeben</p>
                 
-                <input type="password" id="api-key-input" placeholder="AIzSy..." class="w-full bg-slate-800 border border-slate-700 p-4 rounded-xl text-center text-lg font-mono text-white focus:border-blue-500 outline-none transition mb-4">
+                <input type="password" id="api-key-input" placeholder="AQ..." class="w-full bg-slate-800 border border-slate-700 p-4 rounded-xl text-center text-lg font-mono text-white focus:border-blue-500 outline-none transition mb-4">
                 
                 <div id="auth-error" class="hidden bg-red-900/30 border border-red-500/50 text-red-200 text-xs p-3 rounded-lg mb-4 text-left font-mono overflow-x-auto max-h-32">Error</div>
 
@@ -263,7 +262,7 @@
                 </button>
                 
                 <div class="mt-4 text-[10px] text-slate-600">
-                    Prüfe v1beta & v1 (Model Scan)
+                    Neuen Key erstellen: aistudio.google.com/apikey
                 </div>
             </div>
         </section>
@@ -295,6 +294,9 @@
             </div>
             <h2 class="text-3xl font-black uppercase animate-pulse text-white mt-8 tracking-widest">Generiere...</h2>
             <div id="loading-sub" class="text-sm text-blue-400 mt-2 font-bold font-mono">KI erstellt 36 Fragen</div>
+            <div class="w-80 max-w-[80vw] h-4 bg-slate-800 rounded-full overflow-hidden mt-6" role="progressbar" aria-label="Fortschritt der Fragen">
+                <div id="progress-bar" class="h-full bg-blue-500 rounded-full transition-all duration-500" style="width: 0%"></div>
+            </div>
         </section>
 
         <!-- STEP 4: BOARD VIEW -->
@@ -338,6 +340,7 @@
         </div>
 
         <div class="w-full flex flex-col gap-4">
+            <button id="q-joker-btn" onclick="useJoker()" class="w-full bg-blue-700 hover:bg-blue-600 py-4 rounded-xl font-black text-lg uppercase transition shadow-lg text-white disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-blue-700">📞 Telefonjoker</button>
             <button id="show-ans-btn" onclick="showAnswer()" class="w-full bg-slate-100 text-slate-900 py-5 rounded-xl font-black text-xl uppercase hover:bg-white transition shadow-lg">Lösung zeigen</button>
             <div id="action-btns" class="hidden w-full flex gap-4">
                 <button onclick="resolveQuestion(true)" class="flex-1 bg-green-600 py-5 rounded-xl font-black text-xl uppercase hover:bg-green-500 transition shadow-lg shadow-green-900/20">Richtig (+)</button>
@@ -425,7 +428,6 @@
 
     let apiKey = "";
     let validModel = "";
-    let validApiVersion = "v1beta"; 
     const values = [100, 200, 300, 400, 500, 600];
     const defaultThemes = ["Weltraum", "80er Jahre", "Geografie", "Film", "Tiere", "Sport"];
     
@@ -466,6 +468,72 @@
         document.getElementById('auth-view').classList.add('active');
     }
 
+    // Aktuelle Modelle in Reihenfolge der Bevorzugung. Bei Abschaltungen nur diese Liste anpassen:
+    // https://ai.google.dev/gemini-api/docs/deprecations
+    const MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest'];
+    const API_URL = 'https://generativelanguage.googleapis.com/v1beta/models/';
+
+    // Probiert die Modelle nacheinander und gibt den Antworttext zurück
+    async function callGemini(key, prompt, generationConfig, onText) {
+        const order = validModel ? [validModel, ...MODELS.filter(m => m !== validModel)] : MODELS;
+        let lastError = "";
+
+        for (const model of order) {
+            // Mit onText kommt die Antwort stückweise (Streaming)
+            const method = onText ? 'streamGenerateContent?alt=sse' : 'generateContent';
+            const res = await fetch(`${API_URL}${model}:${method}`, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'x-goog-api-key': key},
+                body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig })
+            });
+
+            if (res.ok) {
+                validModel = model;
+                return onText ? readStream(res, onText) : extractText(await res.json());
+            }
+
+            const body = await res.json().catch(() => ({}));
+            lastError = `${model} (${res.status}): ${body.error?.message || res.statusText}`;
+            console.warn(lastError);
+            // Ungültiger oder gesperrter Key: ein anderes Modell hilft nicht
+            if (res.status === 401 || res.status === 403 || /api key/i.test(lastError)) break;
+        }
+        throw new Error(lastError);
+    }
+
+    function extractText(body) {
+        const parts = body.candidates?.[0]?.content?.parts || [];
+        return parts.filter(p => !p.thought).map(p => p.text || "").join("");
+    }
+
+    async function readStream(res, onText) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "", text = "";
+
+        while (true) {
+            const { done, value } = await reader.read();
+            buffer += done ? decoder.decode() + "\n" : decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop(); // unvollständige Zeile aufheben
+
+            for (const line of lines) {
+                if (!line.startsWith("data:")) continue;
+                const body = JSON.parse(line.slice(5));
+                if (body.error) throw new Error(body.error.message);
+                text += extractText(body);
+                onText(text);
+            }
+            if (done) return text;
+        }
+    }
+
+    function showProgress(count) {
+        document.getElementById('progress-bar').style.width = `${count / 36 * 100}%`;
+        document.getElementById('loading-sub').innerText =
+            count === 0 ? "KI denkt nach..." : `${count} von 36 Fragen erstellt`;
+    }
+
     async function validateKey() {
         const btn = document.getElementById('auth-btn');
         const spinner = document.getElementById('auth-spinner');
@@ -483,63 +551,17 @@
         errBox.classList.add('hidden');
         errBox.innerText = ""; 
 
-        const modelsToTry = [
-            'gemini-1.5-flash', 
-            'gemini-1.5-pro',
-            'gemini-1.0-pro',
-            'gemini-pro'
-        ];
-        
-        const apiVersions = ['v1beta', 'v1'];
-        
         let success = false;
         let lastError = "";
 
-        outerLoop:
-        for (const ver of apiVersions) {
-            for (const model of modelsToTry) {
-                try {
-                    const res = await fetch(`https://generativelanguage.googleapis.com/${ver}/models/${model}:generateContent?key=${inputKey}`, {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({ contents: [{ parts: [{ text: "Hi" }] }] })
-                    });
-
-                    if (res.ok) {
-                        success = true;
-                        validModel = model;
-                        validApiVersion = ver;
-                        apiKey = inputKey;
-                        localStorage.setItem('quiz_api_key', apiKey);
-                        console.log(`Connected via ${ver}/${validModel}`);
-                        break outerLoop;
-                    } else {
-                        const txt = await res.text();
-                        lastError += `[${ver}/${model}: ${res.status}] `;
-                    }
-                } catch (e) {
-                    lastError += `[${ver}/${model}: Err] `;
-                }
-            }
-        }
-        
-        if(!success) {
-            try {
-                const resList = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${inputKey}`);
-                if(resList.ok) {
-                    const data = await resList.json();
-                    if(data.models && data.models.length > 0) {
-                        const capModel = data.models.find(m => m.supportedGenerationMethods.includes('generateContent'));
-                        if(capModel) {
-                            validModel = capModel.name.replace('models/', '');
-                            validApiVersion = 'v1beta';
-                            apiKey = inputKey;
-                            success = true;
-                            console.log("Auto-detected model:", validModel);
-                        }
-                    }
-                }
-            } catch(e) { console.warn("ListModels failed"); }
+        try {
+            await callGemini(inputKey, "Hi");
+            success = true;
+            apiKey = inputKey;
+            localStorage.setItem('quiz_api_key', apiKey);
+            console.log(`Connected via ${validModel}`);
+        } catch (e) {
+            lastError = e.message;
         }
 
         btn.classList.remove('opacity-50', 'pointer-events-none');
@@ -550,7 +572,7 @@
             goToLobby();
         } else {
             AudioEngine.playError();
-            errBox.innerText = `Verbindung fehlgeschlagen.\nLog: ${lastError.substring(0, 200)}...`;
+            errBox.innerText = `Verbindung fehlgeschlagen.\n${lastError.substring(0, 300)}`;
             errBox.classList.remove('hidden');
         }
     }
@@ -644,27 +666,34 @@
     async function fetchQuizData() {
         const themeList = state.categories.map(c => c.name).join(", ");
         const sys = `Output JSON ONLY. No markdown.
-        Tasks: Create 6 categories based on: ${themeList}.
-        Each category: 6 questions (values 100-600).
-        Format: [{"topic": "Short Title", "data": {"100": ["Q?", "A"], ...}}, ...]`;
+        Tasks: Create 6 categories based on: ${themeList}. Keep this order.
+        Each category: 6 questions (values 100-600) for a casual, family-friendly party quiz. Players are aged 6 to 80.
+        Difficulty: 100-200 very easy (a 6-year-old child can answer it), 300-400 medium general knowledge,
+        500-600 challenging but solvable without expert knowledge.
+        Write all questions and answers in German. Make sure the answers are factually correct.
+        Format: [{"topic": "Short Title", "data": {"100": ["Q?", "A"], "200": ["Q?", "A"], "300": ["Q?", "A"], "400": ["Q?", "A"], "500": ["Q?", "A"], "600": ["Q?", "A"]}}, ...]`;
+
+        showProgress(0);
 
         try {
-            const response = await fetch(`https://generativelanguage.googleapis.com/${validApiVersion}/models/${validModel}:generateContent?key=${apiKey}`, {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ contents: [{ parts: [{ text: sys }] }] })
-            });
-
-            if (!response.ok) throw new Error("API Error");
-
-            const raw = await response.json();
-            let text = raw.candidates[0].content.parts[0].text;
+            // Jeder Punktwert ("100": ... "600":) im Text steht für eine Frage
+            let text = await callGemini(apiKey, sys, { responseMimeType: "application/json" },
+                partial => showProgress(Math.min(36, (partial.match(/"[1-6]00"\s*:/g) || []).length)));
             text = text.replace(/```json/g, '').replace(/```/g, '').trim();
-            applyQuizData(JSON.parse(text));
+            const data = JSON.parse(text);
+
+            // Unvollständige Antworten abfangen
+            const complete = Array.isArray(data) && data.length >= 6 &&
+                data.slice(0, 6).every(cat => values.every(v => Array.isArray(cat.data?.[v]) && cat.data[v].length >= 2));
+            if (!complete) throw new Error("Die KI hat unvollständige Daten geliefert.");
+
+            applyQuizData(data);
+            showProgress(36);
+            await new Promise(done => setTimeout(done, 600));
 
         } catch (e) {
             console.error("Game Gen Error:", e);
-            alert("Fehler bei Generierung. Lade Fallback-Daten.");
+            alert(`Fehler bei Generierung. Lade Fallback-Daten.\n\n${e.message}`);
             useMockData();
         }
     }
@@ -730,7 +759,7 @@
             div.innerHTML = `
                 <div class="text-[10px] uppercase font-bold truncate max-w-[90px] ${nameColor}">${p.name}</div>
                 <div class="text-xl font-black mb-1">${p.score}</div>
-                <button onclick="useJoker(${i})" class="joker-btn ${p.jokerUsed ? 'used' : ''}" ${p.jokerUsed ? 'disabled' : ''}>📞</button>
+                <span class="joker-btn ${p.jokerUsed ? 'used' : ''}" title="${p.jokerUsed ? 'Joker verbraucht' : 'Joker verfügbar'}">📞</span>
             `;
             list.appendChild(div);
         });
@@ -738,13 +767,26 @@
         if(activeEl) activeEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
     }
 
-    function useJoker(idx) {
-        if (state.players[idx].jokerUsed) return;
+    // Joker gehört immer dem Spieler, der gerade an der Reihe ist
+    function useJoker() {
+        const player = state.players[state.turn];
+        if (player.jokerUsed) return;
         AudioEngine.playHover();
+        player.jokerUsed = true;
         document.getElementById('joker-modal').classList.remove('hidden');
-        state.players[idx].jokerUsed = true;
+        updateJokerButton();
         renderPlayers();
     }
+
+    function updateJokerButton() {
+        const player = state.players[state.turn];
+        const btn = document.getElementById('q-joker-btn');
+        btn.disabled = player.jokerUsed;
+        btn.innerText = player.jokerUsed
+            ? `📞 Joker von ${player.name} verbraucht`
+            : `📞 Telefonjoker für ${player.name}`;
+    }
+
     function closeJoker() { document.getElementById('joker-modal').classList.add('hidden'); }
     function closeModalWithoutAction() { document.getElementById('q-modal').classList.add('hidden'); }
 
@@ -761,12 +803,15 @@
         document.getElementById('ans-box').classList.add('hidden');
         document.getElementById('action-btns').classList.add('hidden');
         document.getElementById('show-ans-btn').classList.remove('hidden');
+        updateJokerButton();
+        document.getElementById('q-joker-btn').classList.remove('hidden');
         document.getElementById('q-modal').classList.remove('hidden');
     }
 
     function showAnswer() {
         AudioEngine.playClick();
         document.getElementById('ans-box').classList.remove('hidden');
+        document.getElementById('q-joker-btn').classList.add('hidden');
         document.getElementById('show-ans-btn').classList.add('hidden');
         document.getElementById('action-btns').classList.remove('hidden');
     }
